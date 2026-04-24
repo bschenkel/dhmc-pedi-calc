@@ -1,0 +1,852 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#991b1b">
+  <title>DHMC Pedi Anesthesia Dosing Calculator</title>
+
+  <!-- PWA / home screen -->
+  <link rel="manifest" href="manifest.json">
+  <link rel="apple-touch-icon" href="icon-180.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Pedi Calc">
+  <meta name="mobile-web-app-capable" content="yes">
+
+  <!-- React + Babel (cached by service worker after first load) -->
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>
+
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #ffffff;
+      -webkit-tap-highlight-color: transparent;
+      -webkit-text-size-adjust: 100%;
+    }
+    * { box-sizing: border-box; }
+    input, button { -webkit-appearance: none; appearance: none; }
+
+    /* Boot-state splash so the user sees something immediately */
+    #root:empty::before {
+      content: '';
+      position: fixed;
+      inset: 0;
+      background: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #boot {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font: 500 14px/1.3 -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      color: #737373;
+      pointer-events: none;
+    }
+    #boot.gone { display: none; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <div id="boot">Loading…</div>
+
+  <script type="text/babel" data-presets="react">
+const { useState, useRef } = React;
+
+// --- formatting helpers ------------------------------------------
+const fmt = (n) => {
+  if (!isFinite(n) || isNaN(n)) return '—';
+  const r = Math.round(n * 1e6) / 1e6;
+  return r.toString();
+};
+
+const totalMcg = (dose, doseUnit, wkg) =>
+  (doseUnit === 'mg/kg' ? dose * 1000 : dose) * wkg;
+
+const volumeML = (mcg, conc, concUnit) => {
+  const concMcg = concUnit === 'mg/mL' ? conc * 1000 : conc;
+  return mcg / concMcg;
+};
+
+// --- drug catalog -------------------------------------------------
+const EMERGENCY = [
+  {
+    id: 'atropine',
+    name: 'Atropine',
+    subtitle: 'IV',
+    conc: 0.1,
+    concUnit: 'mg/mL',
+    doses: [{ value: 0.02, unit: 'mg/kg' }],
+  },
+  {
+    id: 'succ-im-laryngo',
+    name: 'Succinylcholine',
+    subtitle: 'IM · Laryngospasm',
+    conc: 20,
+    concUnit: 'mg/mL',
+    doses: [{ value: 4, unit: 'mg/kg' }],
+    note: 'Don\u2019t forget the IM needle!',
+  },
+  {
+    id: 'succ-iv-laryngo',
+    name: 'Succinylcholine',
+    subtitle: 'IV · Laryngospasm',
+    conc: 20,
+    concUnit: 'mg/mL',
+    doses: [
+      { value: 0.2, unit: 'mg/kg', label: 'Start' },
+      { value: 0.5, unit: 'mg/kg', label: 'Titrate up to 0.5 mg/kg' },
+    ],
+    note: 'Start at 0.2 mg/kg; titrate up to 0.5 mg/kg if not immediately resolved.',
+  },
+  {
+    id: 'succ-iv-intub',
+    name: 'Succinylcholine',
+    subtitle: 'IV · Intubation',
+    conc: 20,
+    concUnit: 'mg/mL',
+    doses: [{ value: 2, unit: 'mg/kg' }],
+  },
+  { id: 'epi-station', kind: 'epi' },
+];
+
+const ROUTINE = [
+  {
+    id: 'rocuronium',
+    name: 'Rocuronium',
+    subtitle: 'IV',
+    conc: 10,
+    concUnit: 'mg/mL',
+    doses: [
+      { value: 0.1, unit: 'mg/kg', label: 'Maintenance · low' },
+      { value: 0.2, unit: 'mg/kg', label: 'Maintenance · high' },
+      { value: 1.3, unit: 'mg/kg', label: 'RSI' },
+    ],
+  },
+  {
+    id: 'fentanyl',
+    name: 'Fentanyl',
+    subtitle: 'IV',
+    conc: 50,
+    concUnit: 'mcg/mL',
+    doses: [
+      { value: 1, unit: 'mcg/kg', label: 'Start' },
+      { value: 2, unit: 'mcg/kg', label: 'Max' },
+    ],
+    note: 'Usually start at 1 mcg/kg, then up to 2 mcg/kg.',
+  },
+  {
+    id: 'toradol',
+    name: 'Toradol',
+    subtitle: 'IV',
+    conc: 30,
+    concUnit: 'mg/mL',
+    doses: [{ value: 0.5, unit: 'mg/kg' }],
+  },
+  {
+    id: 'dexmed',
+    name: 'Dexmedetomidine',
+    subtitle: 'IV',
+    conc: 4,
+    concUnit: 'mcg/mL',
+    doses: [
+      { value: 0.25, unit: 'mcg/kg', label: 'OSC typical' },
+      { value: 0.5, unit: 'mcg/kg', label: 'OSC max' },
+      { value: 2, unit: 'mcg/kg', label: 'Max dose' },
+    ],
+    note: 'Use ~0.25 mcg/kg at the OSC (no more than 0.5). Higher doses usually fine at the main OR.',
+  },
+  {
+    id: 'ondansetron',
+    name: 'Ondansetron',
+    subtitle: 'IV',
+    conc: 2,
+    concUnit: 'mg/mL',
+    doses: [{ value: 0.1, unit: 'mg/kg' }],
+  },
+  {
+    id: 'dexamethasone',
+    name: 'Dexamethasone',
+    subtitle: 'IV · PONV prophylaxis',
+    conc: 4,
+    concUnit: 'mg/mL',
+    doses: [{ value: 0.1, unit: 'mg/kg' }],
+  },
+  { id: 'cefazolin-station', kind: 'cefazolin' },
+];
+
+const CHECKLIST_ITEMS = [
+  { id: 'atropine', name: 'Atropine', section: 'Emergency' },
+  { id: 'succ-im-laryngo', name: 'Succinylcholine — IM, laryngospasm', section: 'Emergency' },
+  { id: 'succ-iv-laryngo', name: 'Succinylcholine — IV, laryngospasm', section: 'Emergency' },
+  { id: 'succ-iv-intub', name: 'Succinylcholine — IV, intubation', section: 'Emergency' },
+  { id: 'epi-code', name: 'Epinephrine — Code-dose syringe (100 mcg/mL)', section: 'Emergency' },
+  { id: 'epi-dilute', name: 'Epinephrine — Dilute syringe (10 mcg/mL)', section: 'Emergency' },
+  { id: 'rocuronium', name: 'Rocuronium', section: 'Routine' },
+  { id: 'fentanyl', name: 'Fentanyl', section: 'Routine' },
+  { id: 'toradol', name: 'Toradol', section: 'Routine' },
+  { id: 'dexmed', name: 'Dexmedetomidine', section: 'Routine' },
+  { id: 'ondansetron', name: 'Ondansetron', section: 'Routine' },
+  { id: 'dexamethasone', name: 'Dexamethasone', section: 'Routine' },
+  { id: 'cefazolin-station', name: 'Cefazolin', section: 'Routine' },
+];
+
+// --- main component -----------------------------------------------
+function PediAnesthesiaCalculator() {
+  const [weight, setWeight] = useState('');
+  const [tab, setTab] = useState('emergency');
+  const [checked, setChecked] = useState({});
+  const inputRef = useRef(null);
+
+  const wkg = parseFloat(weight);
+  const hasWeight = !isNaN(wkg) && wkg > 0;
+  const list = tab === 'emergency' ? EMERGENCY : ROUTINE;
+
+  const onWeightChange = (e) => {
+    const v = e.target.value;
+    if (v === '' || /^[0-9]*\.?[0-9]*$/.test(v)) setWeight(v);
+  };
+
+  const toggleCheck = (id) => setChecked((p) => ({ ...p, [id]: !p[id] }));
+  const resetChecks = () => setChecked({});
+  const checkedCount = Object.values(checked).filter(Boolean).length;
+
+  return (
+    <>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700&display=swap');
+
+        .pa-app {
+          font-family: 'Hanken Grotesk', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+          color: #0a0a0a;
+          background: #ffffff;
+        }
+        .pa-num {
+          font-variant-numeric: tabular-nums;
+          font-feature-settings: 'tnum' 1;
+        }
+        .pa-label {
+          font-size: 11px;
+          text-transform: uppercase;
+          letter-spacing: 0.1em;
+          color: #737373;
+          font-weight: 500;
+        }
+
+        /* ---- Weight input ---- */
+        .pa-weight-card {
+          background: #ffffff;
+          border: 1px solid #e5e5e5;
+          border-radius: 4px;
+          padding: 18px 20px 16px;
+          transition: border-color 150ms ease, box-shadow 150ms ease;
+        }
+        .pa-weight-card.empty {
+          border-color: #0a0a0a;
+          box-shadow: 0 0 0 3px #f5f5f5;
+        }
+        .pa-weight-card:focus-within {
+          border-color: #0a0a0a;
+          box-shadow: 0 0 0 3px #ededed;
+        }
+        .pa-weight-input {
+          font-family: 'Hanken Grotesk', sans-serif;
+          font-variant-numeric: tabular-nums;
+          font-feature-settings: 'tnum' 1;
+          font-size: 68px;
+          font-weight: 500;
+          letter-spacing: -0.035em;
+          width: 100%;
+          border: none;
+          outline: none;
+          background: transparent;
+          color: #0a0a0a;
+          padding: 0;
+          line-height: 1;
+        }
+        .pa-weight-input::placeholder { color: #d4d4d4; font-weight: 400; }
+        .pa-weight-input::-webkit-outer-spin-button,
+        .pa-weight-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+
+        /* ---- Tabs ---- */
+        .pa-tab-btn {
+          flex: 1;
+          padding: 12px 8px;
+          background: transparent;
+          border: none;
+          font-family: inherit;
+          font-size: 12px;
+          font-weight: 600;
+          letter-spacing: 0.08em;
+          text-transform: uppercase;
+          cursor: pointer;
+          color: #737373;
+          border-bottom: 2px solid transparent;
+          transition: color 120ms ease, border-color 120ms ease;
+        }
+        .pa-tab-btn:hover { color: #0a0a0a; }
+        .pa-tab-btn.active { color: #0a0a0a; border-bottom-color: #0a0a0a; }
+        .pa-tab-btn.active.emergency { color: #991b1b; border-bottom-color: #991b1b; }
+
+        /* ---- Drug card ---- */
+        .pa-card {
+          background: #ffffff;
+          border: 1px solid #e5e5e5;
+          border-radius: 4px;
+          padding: 16px 18px 14px;
+          margin-bottom: 10px;
+        }
+        .pa-card-em { border-left: 3px solid #991b1b; }
+
+        .pa-drug-name {
+          margin: 0;
+          font-size: 18px;
+          font-weight: 600;
+          letter-spacing: -0.015em;
+          line-height: 1.2;
+        }
+        .pa-drug-subtitle {
+          font-size: 14px;
+          font-weight: 600;
+          color: #0a0a0a;
+          letter-spacing: -0.005em;
+          margin-top: 3px;
+          line-height: 1.3;
+        }
+        .pa-drug-subtitle.em { color: #991b1b; }
+        .pa-drug-conc {
+          font-size: 12px;
+          color: #737373;
+          margin: 4px 0 10px;
+          font-variant-numeric: tabular-nums;
+          font-feature-settings: 'tnum' 1;
+        }
+
+        /* ---- Dose row ---- */
+        .pa-dose-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 16px;
+          padding: 12px 0;
+          border-top: 1px solid #f0f0f0;
+        }
+        .pa-dose-row:first-of-type { border-top: none; padding-top: 6px; }
+
+        .pa-dose-label {
+          font-size: 11.5px;
+          text-transform: uppercase;
+          letter-spacing: 0.08em;
+          color: #525252;
+          font-weight: 600;
+          margin-bottom: 3px;
+        }
+        .pa-dose-label.em { color: #991b1b; }
+        .pa-dose-desc {
+          font-size: 13px;
+          color: #404040;
+          font-variant-numeric: tabular-nums;
+          font-feature-settings: 'tnum' 1;
+          line-height: 1.35;
+        }
+        .pa-dose-desc .muted { color: #737373; }
+
+        /* ---- The output: mL volume ---- */
+        .pa-vol {
+          font-family: 'Hanken Grotesk', sans-serif;
+          font-variant-numeric: tabular-nums;
+          font-feature-settings: 'tnum' 1;
+          font-size: 32px;
+          font-weight: 700;
+          color: #0a0a0a;
+          letter-spacing: -0.035em;
+          line-height: 1;
+          white-space: nowrap;
+          flex-shrink: 0;
+        }
+        .pa-vol.em { color: #991b1b; }
+        .pa-vol.placeholder { color: #d4d4d4; }
+        .pa-vol-unit {
+          font-size: 13px;
+          color: #737373;
+          margin-left: 4px;
+          font-weight: 500;
+          letter-spacing: 0;
+        }
+        .pa-vol.placeholder .pa-vol-unit { color: #d4d4d4; }
+
+        .pa-note {
+          font-size: 12.5px;
+          color: #525252;
+          line-height: 1.55;
+          margin: 10px 0 0;
+          padding-top: 10px;
+          border-top: 1px solid #f0f0f0;
+        }
+
+        /* ---- Syringe chip (epi) ---- */
+        .pa-syr-chip {
+          display: inline-block;
+          font-size: 10.5px;
+          font-weight: 700;
+          letter-spacing: 0.05em;
+          padding: 2px 7px;
+          border-radius: 2px;
+          margin-left: 8px;
+          vertical-align: 1px;
+          line-height: 1.3;
+        }
+        .pa-syr-code { background: #991b1b; color: #ffffff; }
+        .pa-syr-dilute { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
+
+        /* ---- Prep boxes ---- */
+        .pa-prep-box {
+          background: #fafafa;
+          border: 1px solid #e5e5e5;
+          border-left: 3px solid #991b1b;
+          padding: 12px 14px;
+          margin-bottom: 14px;
+        }
+        .pa-prep-tag {
+          font-size: 10.5px;
+          text-transform: uppercase;
+          letter-spacing: 0.1em;
+          color: #991b1b;
+          font-weight: 600;
+          margin-bottom: 8px;
+        }
+        .pa-prep-step {
+          font-size: 13px;
+          line-height: 1.5;
+          color: #262626;
+          padding: 8px 0;
+        }
+        .pa-prep-step + .pa-prep-step { border-top: 1px dashed #e5e5e5; }
+        .pa-prep-step-head {
+          font-weight: 600;
+          color: #0a0a0a;
+          margin-bottom: 3px;
+        }
+
+        .pa-cef-box {
+          background: #fafafa;
+          border: 1px solid #e5e5e5;
+          border-radius: 4px;
+          padding: 10px 14px;
+          margin-top: 8px;
+          font-size: 13px;
+          line-height: 1.55;
+          color: #262626;
+        }
+
+        /* ---- Buttons ---- */
+        .pa-clear-btn {
+          font-family: inherit;
+          font-size: 11px;
+          text-transform: uppercase;
+          letter-spacing: 0.08em;
+          color: #737373;
+          background: transparent;
+          border: 1px solid #e5e5e5;
+          border-radius: 2px;
+          padding: 4px 10px;
+          cursor: pointer;
+          font-weight: 500;
+          transition: color 120ms ease, border-color 120ms ease;
+        }
+        .pa-clear-btn:hover { color: #0a0a0a; border-color: #a3a3a3; }
+
+        /* ---- Checklist ---- */
+        .pa-check-row {
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          padding: 12px 10px;
+          border-radius: 2px;
+          cursor: pointer;
+          transition: background 100ms ease;
+          min-height: 44px;
+        }
+        .pa-check-row:hover { background: #fafafa; }
+        .pa-check-box {
+          width: 20px;
+          height: 20px;
+          border: 1.5px solid #a3a3a3;
+          border-radius: 2px;
+          flex-shrink: 0;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          transition: all 120ms ease;
+        }
+        .pa-check-box.checked { background: #0a0a0a; border-color: #0a0a0a; }
+        .pa-check-box.checked::after {
+          content: '';
+          width: 10px;
+          height: 5px;
+          border-left: 2px solid #ffffff;
+          border-bottom: 2px solid #ffffff;
+          transform: rotate(-45deg) translate(1px, -2px);
+        }
+        .pa-check-text { font-size: 14px; color: #0a0a0a; line-height: 1.35; }
+        .pa-check-text.checked { color: #a3a3a3; text-decoration: line-through; }
+
+        /* ---- Responsive tweaks for narrow phones ---- */
+        @media (max-width: 380px) {
+          .pa-vol { font-size: 28px; }
+          .pa-weight-input { font-size: 60px; }
+          .pa-drug-name { font-size: 17px; }
+        }
+      `}</style>
+
+      <div className="pa-app" style={{ minHeight: '100vh' }}>
+        <div style={{ maxWidth: '560px', margin: '0 auto', padding: '24px 16px 48px' }}>
+
+          {/* ----- Title ----- */}
+          <header style={{ marginBottom: 24, borderBottom: '1px solid #e5e5e5', paddingBottom: 16 }}>
+            <h1 style={{
+              fontSize: 22, fontWeight: 600, margin: 0,
+              letterSpacing: '-0.02em', lineHeight: 1.2,
+            }}>
+              DHMC Pedi Anesthesia Dosing Calculator
+            </h1>
+          </header>
+
+          {/* ----- Weight input (sticky) ----- */}
+          <div style={{ position: 'sticky', top: 8, zIndex: 10, marginBottom: 20, background: '#ffffff' }}>
+            <div className={`pa-weight-card ${!hasWeight ? 'empty' : ''}`}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                <span className="pa-label">Patient weight</span>
+                {weight && (
+                  <button
+                    className="pa-clear-btn"
+                    onClick={() => { setWeight(''); setTimeout(() => inputRef.current?.focus(), 0); }}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: 12 }}>
+                <input
+                  ref={inputRef}
+                  className="pa-weight-input"
+                  type="text"
+                  inputMode="decimal"
+                  pattern="[0-9]*[.]?[0-9]*"
+                  placeholder="—"
+                  value={weight}
+                  onChange={onWeightChange}
+                  aria-label="Patient weight in kilograms"
+                />
+                <span className="pa-num" style={{ fontSize: 20, color: '#737373', fontWeight: 400 }}>kg</span>
+              </div>
+              {hasWeight ? (
+                <p className="pa-num" style={{ margin: '4px 0 0', fontSize: 12, color: '#737373' }}>
+                  ≈ {fmt(Math.round(wkg * 2.2046 * 10) / 10)} lb
+                </p>
+              ) : (
+                <p style={{ margin: '4px 0 0', fontSize: 12, color: '#a3a3a3' }}>
+                  Enter weight to calculate all doses
+                </p>
+              )}
+            </div>
+          </div>
+
+          {/* ----- Tabs ----- */}
+          <div style={{ display: 'flex', borderBottom: '1px solid #e5e5e5', marginBottom: 16 }}>
+            <button
+              className={`pa-tab-btn ${tab === 'emergency' ? 'active emergency' : ''}`}
+              onClick={() => setTab('emergency')}
+            >
+              Emergency
+            </button>
+            <button
+              className={`pa-tab-btn ${tab === 'routine' ? 'active' : ''}`}
+              onClick={() => setTab('routine')}
+            >
+              Routine IV
+            </button>
+          </div>
+
+          {/* ----- Drug list ----- */}
+          <div>
+            {list.map((drug) => {
+              if (drug.kind === 'epi') return <EpiCard key={drug.id} wkg={wkg} hasWeight={hasWeight} />;
+              if (drug.kind === 'cefazolin') return <CefazolinCard key={drug.id} wkg={wkg} hasWeight={hasWeight} />;
+              return (
+                <DrugCard
+                  key={drug.id}
+                  drug={drug}
+                  wkg={wkg}
+                  hasWeight={hasWeight}
+                  emergency={tab === 'emergency'}
+                />
+              );
+            })}
+          </div>
+
+          {/* ----- Preparation checklist ----- */}
+          <section style={{ marginTop: 32, paddingTop: 20, borderTop: '1px solid #e5e5e5' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 14 }}>
+              <div>
+                <h2 style={{ fontSize: 16, fontWeight: 600, margin: 0, letterSpacing: '-0.01em' }}>
+                  Preparation checklist
+                </h2>
+                <p className="pa-num" style={{ fontSize: 12, color: '#737373', margin: '2px 0 0' }}>
+                  {checkedCount} / {CHECKLIST_ITEMS.length} drawn up
+                </p>
+              </div>
+              {checkedCount > 0 && (
+                <button className="pa-clear-btn" onClick={resetChecks}>Reset</button>
+              )}
+            </div>
+
+            {['Emergency', 'Routine'].map((section) => (
+              <div key={section} style={{ marginBottom: 12 }}>
+                <div className="pa-label" style={{ marginBottom: 4, paddingLeft: 10 }}>
+                  {section}
+                </div>
+                {CHECKLIST_ITEMS.filter((i) => i.section === section).map((item) => {
+                  const isChecked = !!checked[item.id];
+                  return (
+                    <div
+                      key={item.id}
+                      className="pa-check-row"
+                      onClick={() => toggleCheck(item.id)}
+                      role="checkbox"
+                      aria-checked={isChecked}
+                      tabIndex={0}
+                      onKeyDown={(e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); toggleCheck(item.id); } }}
+                    >
+                      <div className={`pa-check-box ${isChecked ? 'checked' : ''}`} />
+                      <span className={`pa-check-text ${isChecked ? 'checked' : ''}`}>{item.name}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+          </section>
+
+          {/* ----- Disclaimer ----- */}
+          <p style={{ fontSize: 11, color: '#a3a3a3', lineHeight: 1.55, textAlign: 'center', marginTop: 32, padding: '0 12px' }}>
+            Calculator aid only. Verify every dose and volume against institutional guidelines and clinical judgment before administration.
+          </p>
+        </div>
+      </div>
+    </>
+  );
+}
+
+// ---------- generic drug card ----------
+function DrugCard({ drug, wkg, hasWeight, emergency }) {
+  return (
+    <div className={`pa-card ${emergency ? 'pa-card-em' : ''}`}>
+      <h3 className="pa-drug-name">{drug.name}</h3>
+      {drug.subtitle && (
+        <div className={`pa-drug-subtitle ${emergency ? 'em' : ''}`}>{drug.subtitle}</div>
+      )}
+      <p className="pa-drug-conc">{drug.conc} {drug.concUnit}</p>
+
+      {drug.doses.map((dose, i) => (
+        <DoseRow key={i} dose={dose} drug={drug} wkg={wkg} hasWeight={hasWeight} emergency={emergency} />
+      ))}
+
+      {drug.note && <p className="pa-note">{drug.note}</p>}
+    </div>
+  );
+}
+
+function DoseRow({ dose, drug, wkg, hasWeight, emergency }) {
+  const total = dose.value * wkg;
+  const totalUnit = dose.unit.replace('/kg', '');
+  const mcg = totalMcg(dose.value, dose.unit, wkg);
+  const vol = volumeML(mcg, drug.conc, drug.concUnit);
+
+  return (
+    <div className="pa-dose-row">
+      <div style={{ minWidth: 0, flex: 1 }}>
+        {dose.label && (
+          <div className={`pa-dose-label ${emergency ? 'em' : ''}`}>{dose.label}</div>
+        )}
+        <div className="pa-dose-desc">
+          {fmt(dose.value)} {dose.unit}
+          {hasWeight && (
+            <span className="muted"> = {fmt(total)} {totalUnit}</span>
+          )}
+        </div>
+      </div>
+      <div className={`pa-vol ${emergency ? 'em' : ''} ${!hasWeight ? 'placeholder' : ''}`}>
+        {hasWeight ? fmt(vol) : '—'}
+        <span className="pa-vol-unit">mL</span>
+      </div>
+    </div>
+  );
+}
+
+// ---------- epinephrine card (two syringes) ----------
+function EpiCard({ wkg, hasWeight }) {
+  // Code-dose syringe: 100 mcg/mL — used for code IV and IM anaphylaxis
+  // Dilute syringe:    10 mcg/mL  — used for fixed 10 mcg IV anaphylaxis push
+  const codeDose = 10 * wkg;       // mcg (10 mcg/kg)
+  const codeVol  = codeDose / 100; // mL from the Code-dose syringe
+  const imDose   = 10 * wkg;
+  const imVol    = imDose / 100;
+
+  return (
+    <div className="pa-card pa-card-em">
+      <h3 className="pa-drug-name">Epinephrine</h3>
+      <div className="pa-drug-subtitle em">IV / IM</div>
+      <p className="pa-drug-conc">Working syringes: Code-dose (100 mcg/mL) &amp; Dilute (10 mcg/mL)</p>
+
+      <div className="pa-prep-box">
+        <div className="pa-prep-tag">Prepare two syringes first</div>
+        <div className="pa-prep-step">
+          <div className="pa-prep-step-head">
+            Code-dose syringe — 100 mcg/mL
+            <span className="pa-syr-chip pa-syr-code">Code-dose</span>
+          </div>
+          Draw 1 mL of epi 1 mg/mL + 9 mL NS into a 10 cc syringe.
+        </div>
+        <div className="pa-prep-step">
+          <div className="pa-prep-step-head">
+            Dilute syringe — 10 mcg/mL
+            <span className="pa-syr-chip pa-syr-dilute">Dilute</span>
+          </div>
+          Draw 1 mL from the Code-dose syringe + 9 mL NS into another 10 cc syringe.
+        </div>
+      </div>
+
+      {/* IV Code dose — from the Code-dose syringe */}
+      <div className="pa-dose-row">
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div className="pa-dose-label em">
+            IV · Code dose
+            <span className="pa-syr-chip pa-syr-code">Code-dose</span>
+          </div>
+          <div className="pa-dose-desc">
+            10 mcg/kg
+            {hasWeight && <span className="muted"> = {fmt(codeDose)} mcg</span>}
+          </div>
+        </div>
+        <div className={`pa-vol em ${!hasWeight ? 'placeholder' : ''}`}>
+          {hasWeight ? fmt(codeVol) : '—'}
+          <span className="pa-vol-unit">mL</span>
+        </div>
+      </div>
+
+      {/* IM Anaphylaxis — from the Code-dose syringe */}
+      <div className="pa-dose-row">
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div className="pa-dose-label em">
+            IM · Anaphylaxis
+            <span className="pa-syr-chip pa-syr-code">Code-dose</span>
+          </div>
+          <div className="pa-dose-desc">
+            10 mcg/kg
+            {hasWeight && <span className="muted"> = {fmt(imDose)} mcg</span>}
+          </div>
+        </div>
+        <div className={`pa-vol em ${!hasWeight ? 'placeholder' : ''}`}>
+          {hasWeight ? fmt(imVol) : '—'}
+          <span className="pa-vol-unit">mL</span>
+        </div>
+      </div>
+
+      {/* IV Anaphylaxis — fixed dose from the Dilute syringe */}
+      <div className="pa-dose-row">
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div className="pa-dose-label em">
+            IV · Anaphylaxis
+            <span className="pa-syr-chip pa-syr-dilute">Dilute</span>
+          </div>
+          <div className="pa-dose-desc">10 mcg fixed, every 5 min</div>
+        </div>
+        <div className="pa-vol em">
+          1<span className="pa-vol-unit">mL</span>
+        </div>
+      </div>
+
+      <p className="pa-note">
+        IV anaphylaxis dose is fixed (not weight-based): 10 mcg = 1 mL from the Dilute syringe, repeated q5min.
+      </p>
+    </div>
+  );
+}
+
+// ---------- cefazolin card ----------
+function CefazolinCard({ wkg, hasWeight }) {
+  const doseMg = 25 * wkg;
+  let syringe = null;
+  if (hasWeight) {
+    if (doseMg < 1000) syringe = { size: 10, label: 'under 1 g' };
+    else if (doseMg <= 2000) syringe = { size: 2, label: '1–2 g' };
+    else syringe = { size: 2, label: 'over 2 g — confirm dosing' };
+  }
+
+  return (
+    <div className="pa-card">
+      <h3 className="pa-drug-name">Cefazolin</h3>
+      <div className="pa-drug-subtitle">IV · Reconstitute with saline</div>
+
+      <div className="pa-dose-row">
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div className="pa-dose-label">Dose</div>
+          <div className="pa-dose-desc">
+            25 mg/kg
+            {hasWeight && (
+              <span className="muted">
+                {' '}= {fmt(doseMg)} mg
+                {doseMg >= 1000 && <> ({fmt(doseMg / 1000)} g)</>}
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {syringe && (
+        <div className="pa-cef-box">
+          <span style={{ fontWeight: 600 }}>Use a {syringe.size} cc syringe</span>{' '}
+          <span style={{ color: '#737373' }}>({syringe.label})</span> — reconstitute the dose and fill to {syringe.size} mL with saline.
+        </div>
+      )}
+
+      {!hasWeight && (
+        <div className="pa-cef-box" style={{ color: '#a3a3a3' }}>
+          Enter a weight to see which syringe size to use.
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+// ---- mount ----
+const __root = ReactDOM.createRoot(document.getElementById('root'));
+__root.render(<PediAnesthesiaCalculator />);
+
+
+// Remove the loading splash once the component has rendered
+const __boot = document.getElementById('boot');
+if (__boot) __boot.classList.add('gone');
+  </script>
+
+  <script>
+    // Register service worker for offline support.
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('sw.js').catch((err) => {
+          console.warn('SW registration failed:', err);
+        });
+      });
+    }
+  </script>
+</body>
+</html>
